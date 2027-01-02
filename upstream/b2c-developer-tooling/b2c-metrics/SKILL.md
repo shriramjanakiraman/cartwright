@@ -182,7 +182,7 @@ b2c metrics overall --from 24h
 
 ## Series Tags
 
-By default, the CLI enriches each data series with a structured `tags` object to make filtering and grouping easier. The Metrics API returns series identifiers that pack multiple dimensions into a single string (e.g., `bdpx.product`, `bdpx.product HIT`, `2xx bdpx.host`). The `tags` object unpacks these into discrete key-value pairs.
+By default, the CLI enriches each data series with a structured `tags` object to make filtering and grouping easier. The Metrics API returns series identifiers that pack multiple dimensions into a single string (e.g., `bdpx_prd.product`, `bdpx_prd.product MISS`, `bdpx_prd 4xx`, and for eCDN `2xx bdpx.www.example.com`). Most categories prefix IDs with `<realm>_<environment>`; eCDN uses the bare realm. The `tags` object unpacks these into discrete key-value pairs.
 
 **Tag contents (three tiers):**
 
@@ -192,7 +192,9 @@ By default, the CLI enriches each data series with a structured `tags` object to
 
 **Example:**
 
-- `scapi cacheHitRate` series `bdpx.product HIT` → `{"realm":"bdpx","environment":"prd","apiFamily":"product","cacheStatus":"HIT"}`
+- `scapi cacheHitRate` series `bdpx_prd.product MISS` → `{"realm":"bdpx","environment":"prd","apiFamily":"product","cacheStatus":"MISS"}`
+- `scapi responseCount` series `bdpx_prd 4xx` → `{"realm":"bdpx","environment":"prd","statusClass":"4xx"}`
+- `controller totalCalls` series `bdpx_prd.Home-Show` → `{"realm":"bdpx","environment":"prd","controller":"Home-Show"}`
 
 **Disabling tags:**
 
@@ -206,13 +208,13 @@ Tag parsing is a **client-side, best-effort bridge** over the API's current pack
 
 Metrics responses contain an array of metrics. Each metric includes:
 
-- **metricId**: Unique identifier (e.g., `requests_total`)
+- **metricId**: Unique identifier (e.g., `responseCount`)
 - **title**: Human-readable title
 - **description**: What the metric measures
-- **unit**: Unit of measurement (e.g., `requests`, `ms`, `%`); may be empty
+- **unit**: Unit of measurement (e.g., `s`, `%`); empty for counts
 - **dataSeries**: Array of data series, each containing:
   - **id**: Series identifier
-  - **name**: Series name (e.g., `2xx`, `4xx`, `5xx` for HTTP status codes)
+  - **name**: Series name; currently the same packed string as `id`. A series whose `id` equals its `metricId` and has no data is a placeholder (no events in the window)
   - **tags**: Structured dimension tags (enabled by default)
   - **data**: Array of timestamped values:
     - **timestamp**: Epoch milliseconds (the CLI normalizes from the API's epoch-seconds wire format)
@@ -223,7 +225,7 @@ With `--json`, the response is wrapped as `{query, data}` where `query` echoes t
 ```json
 {
   "query": {
-    "category": "overall",
+    "category": "scapi",
     "from": "2026-01-25T10:00:00.000Z",
     "to": "2026-01-25T11:00:00.000Z",
     "fromEpochSeconds": 1737802800,
@@ -231,14 +233,14 @@ With `--json`, the response is wrapped as `{query, data}` where `query` echoes t
   },
   "data": [
     {
-      "metricId": "requests_total",
-      "title": "Total Requests",
-      "description": "Total number of requests",
-      "unit": "requests",
+      "metricId": "responseCount",
+      "title": "Response Count",
+      "description": "Number of responses for SCAPI requests.",
+      "unit": "",
       "dataSeries": [
         {
-          "id": "2xx",
-          "name": "2xx",
+          "id": "bdpx_prd 2xx",
+          "name": "bdpx_prd 2xx",
           "tags": {
             "realm": "bdpx",
             "environment": "prd",
@@ -263,7 +265,7 @@ The Metrics API is also available via the SDK:
 
 ```typescript
 import {createMetricsClient} from '@salesforce/b2c-tooling-sdk/clients';
-import {getScapiMetrics, getOverallMetrics, resolveMetricsWindow} from '@salesforce/b2c-tooling-sdk';
+import {getMetricsRange, getScapiMetrics, MetricsRequestError, resolveMetricsWindow} from '@salesforce/b2c-tooling-sdk';
 
 // Create client
 const client = createMetricsClient(
@@ -274,12 +276,12 @@ const client = createMetricsClient(
   {clientId: 'xxx', clientSecret: 'xxx'},
 );
 
-// Get overall metrics
-// `from`/`to` accept a Date or epoch milliseconds; the SDK converts to
-// the API's epoch-seconds wire format.
-const overallMetrics = await getOverallMetrics(client, 'zzxy_prd', {
-  from: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000), // 7 days ago
-  to: new Date(),
+// Overall metrics for 7 days. One request covers at most 24 hours;
+// getMetricsRange splits a longer range into requests and merges the series.
+// `from`/`to` are epoch milliseconds; the SDK converts to the API's epoch seconds.
+const overallMetrics = await getMetricsRange(client, 'zzxy_prd', 'overall', {
+  from: Date.now() - 7 * 24 * 60 * 60 * 1000,
+  to: Date.now(),
 });
 
 // Get SCAPI metrics with filters
@@ -300,9 +302,33 @@ const historicalMetrics = await getScapiMetrics(client, 'zzxy_prd', {
 
 Available operations: `getOverallMetrics`, `getSalesMetrics`, `getEcdnMetrics`, `getThirdPartyMetrics`, `getScapiMetrics`, `getScapiHooksMetrics`, `getMrtMetrics`, `getControllerMetrics`, `getOcapiMetrics`, `getMetricsByCategory`.
 
-Available helpers: `resolveMetricsWindow({from, to, window})`, `parseMetricsBound(value)`, `enrichMetricsTags(response, category, context)`, `parseSeriesTags({category, metricId, seriesId, context})`.
+Failures throw `MetricsRequestError` with the HTTP `status` and `unavailableReason`: `scope` (the API client lacks `sfcc.metrics` or the tenant), `organization` (not enrolled), or `category` (404: that category isn't enabled; others may work). It is undefined for bad requests and outages, which may work on retry.
+
+```typescript
+try {
+  await getScapiMetrics(client, 'zzxy_prd', {apiFamily: 'checkout'});
+} catch (error) {
+  if (error instanceof MetricsRequestError && error.unavailableReason) {
+    console.log(`Metrics unavailable (${error.unavailableReason}): ${error.detail}`);
+  } else throw error;
+}
+```
+
+Available helpers: `getMetricsRange(client, tenantId, category, {from, to, ...filters})`, `mergeMetricsResponses(responses)`, `resolveMetricsWindow({from, to, window})`, `parseMetricsBound(value)`, `enrichMetricsTags(response, category, context)`, `parseSeriesTags({category, metricId, seriesId, context})`.
 
 All operations accept `(client, tenantId, options?)` and return `Promise<MetricsDataResponse>`. Time-window `from`/`to` accept a `Date` or epoch **milliseconds** (converted to the API's epoch-seconds wire format); response data-point timestamps come back in epoch **milliseconds**. The tenant ID may be bare (e.g., `zzxy_prd`) or prefixed (e.g., `f_ecom_zzxy_prd`) — the SDK normalizes it automatically.
+
+## Logs Behind a Series
+
+Metrics show where and when; logs show what happened. Log entries have no controller or API family field, so search by the `thread`, which embeds them, over the same window:
+
+| Series                                   | `b2c logs search --lcql` (Logs API, B2C Commerce 27.1)  |
+| ---------------------------------------- | ------------------------------------------------------- |
+| `controller` series for `Product-Show`   | `thread:"Product-Show" AND thread:PipelineCallServlet*` |
+| `scapi` series for API family `checkout` | `thread:"_scapi/checkout"`                              |
+| All SCAPI requests                       | `thread:ShopAPIServlet*`                                |
+
+Add `--level error` for error metrics. Without the Logs API, and with WebDAV access to the logs, `b2c logs get --search Product-Show` (or `/_scapi/checkout/`) searches log files, which include the thread in each line, but returns a sample without a total. `third-party` hosts usually don't appear in log entries; search the integration's logger category instead. A log `total` won't match a metric count: metrics count every request, logs only what was logged. See the `b2c-logs` skill and, for incidents, the `b2c-ops` signal joins reference (`skill://b2c-ops/b2c-production-triage/references/signal-joins.md`).
 
 ## Troubleshooting
 
